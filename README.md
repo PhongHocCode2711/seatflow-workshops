@@ -55,6 +55,44 @@ Every successful request returns the upcoming workshops, totals and the current 
 
 A missing cookie on a write returns 400, an unknown workshop returns 404 and a started workshop returns 409. The client refreshes on window focus and polls while visible. A slow refresh cannot overwrite a newer booking response.
 
+### Verify automatic promotion from PowerShell
+
+Run this example against a **fresh local instance** with no other visitors booking the sample workshops. It uses two independent cookie sessions. The first request finds the workshop by title because its database ID can differ between installations.
+
+```powershell
+$api = 'http://127.0.0.1:8080/api/workshops'
+$list = Invoke-RestMethod -Uri $api -SessionVariable visitorA
+$workshop = $list | Where-Object { $_.title -eq 'Inside PostgreSQL' }
+if (@($workshop).Count -ne 1 -or ($workshop.capacity - $workshop.confirmed) -ne 1) {
+    throw 'This check requires one available seat.'
+}
+$null = Invoke-RestMethod -Uri $api -SessionVariable visitorB
+$booking = "$api/$($workshop.id)/booking"
+
+function Show-SeatFlowBooking($feed) {
+    $feed | Where-Object { $_.id -eq $workshop.id } |
+        Select-Object status, position, confirmed, waiting
+}
+
+try {
+    Show-SeatFlowBooking (Invoke-RestMethod -Uri $booking -Method Put -WebSession $visitorA)
+    Show-SeatFlowBooking (Invoke-RestMethod -Uri $booking -Method Put -WebSession $visitorB)
+    $null = Invoke-RestMethod -Uri $booking -Method Delete -WebSession $visitorA
+    Show-SeatFlowBooking (Invoke-RestMethod -Uri $api -WebSession $visitorB)
+} finally {
+    $null = Invoke-RestMethod -Uri $booking -Method Delete -WebSession $visitorB
+    $null = Invoke-RestMethod -Uri $booking -Method Delete -WebSession $visitorA
+}
+```
+
+| Observation | Visitor status | Queue position | Confirmed | Waiting |
+| --- | --- | ---: | ---: | ---: |
+| A reserves the last seat | CONFIRMED | — | 12 | 0 |
+| B requests a seat | WAITLISTED | 1 | 12 | 1 |
+| B checks again after A cancels | CONFIRMED | — | 12 | 0 |
+
+B sends only a GET after A cancels. The change to `CONFIRMED` happens inside the [cancellation transaction](src/main/java/dev/seatflow/WorkshopService.java). The final two requests remove both test visitors' bookings. Repeating a cancellation is safe.
+
 ## Development and tests
 
 For a native build use JDK 21+, Maven 3.9, Node.js 24 and PostgreSQL 16. Point the app at a dedicated database. The local defaults are database `seatflow` on port 5432, user `seatflow` and password `seatflow-local`. Override these using `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and `SPRING_DATASOURCE_PASSWORD`. The test role needs permission to create schemas.
